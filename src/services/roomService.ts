@@ -192,11 +192,12 @@ export class RoomService {
     const room = this.getRoom(roomId);
     if (!room) return false;
     if (!room.elements) room.elements = [];
+    const mapElement = { ...element, mapId: room.mapId || element.mapId };
     const index = room.elements.findIndex((e) => e.id === element.id);
     if (index >= 0) {
-      room.elements[index] = element;
+      room.elements[index] = mapElement;
     } else {
-      room.elements.push(element);
+      room.elements.push(mapElement);
     }
     return true;
   }
@@ -214,20 +215,23 @@ export class RoomService {
   /**
    * Clear all elements from the room canvas
    */
-  public clearElements(roomId: string): boolean {
+  public clearElements(roomId: string, mapId: string): boolean {
     const room = this.getRoom(roomId);
     if (!room) return false;
-    room.elements = [];
+    room.elements = room.elements.filter((element) => element.mapId !== mapId);
     return true;
   }
 
   /**
    * Replace the room canvas with a synchronized undo/redo state
    */
-  public replaceElements(roomId: string, elements: CanvasElement[]): boolean {
+  public replaceElements(roomId: string, mapId: string, elements: CanvasElement[]): boolean {
     const room = this.getRoom(roomId);
     if (!room) return false;
-    room.elements = elements;
+    room.elements = [
+      ...room.elements.filter((element) => element.mapId !== mapId),
+      ...elements.map((element) => ({ ...element, mapId })),
+    ];
     return true;
   }
 

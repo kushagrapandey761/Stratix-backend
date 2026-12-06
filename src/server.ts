@@ -144,15 +144,15 @@ io.on('connection', (socket) => {
     handleUserLeave(socket, data.roomId);
   });
 
-  socket.on("select_map", (data) => {
-    const { roomId, mapId } = data;
+  socket.on('select_map', (data) => {
+    const roomId = data.roomId.trim().toUpperCase();
+    const mapId = data.mapId.trim();
     const room = roomService.getRoom(roomId);
-    if (room) {
-      room.mapId = mapId;
-      broadcastPublicRooms();
-    }
-    // Broadcast the map selection to all members in the room
-    io.to(roomId).emit("select_map", { mapId });
+    if (!room || !isRoomMember(roomId) || !mapId) return;
+
+    room.mapId = mapId;
+    broadcastPublicRooms();
+    io.to(roomId).emit('select_map', { mapId });
   });
 
   socket.on('select_agent', (data, callback) => {
@@ -205,6 +205,7 @@ io.on('connection', (socket) => {
       const agentMarker = {
         id: agentMarkerId,
         type: 'ping' as const,
+        mapId: room.mapId || 'ascent',
         color: member.color,
         strokeWidth: 2,
         x: data.x,
@@ -246,19 +247,25 @@ io.on('connection', (socket) => {
   // 5. Real-time Collaborative Whiteboard (activeElement & drawings)
   socket.on('drawing_live', (data) => {
     if (!isRoomMember(data.roomId)) return;
+    const room = roomService.getRoom(data.roomId);
+    if (!room) return;
     // Broadcast active in-progress drawing preview to all other room operators
     socket.to(data.roomId).emit('drawing_live', {
       userId: socket.id,
-      element: data.element,
+      element: data.element ? { ...data.element, mapId: room.mapId || data.element.mapId } : null,
     });
   });
 
   socket.on('element_commit', (data) => {
-    if (!isRoomMember(data.roomId) || !roomService.addElement(data.roomId, data.element)) return;
+    if (!isRoomMember(data.roomId)) return;
+    const room = roomService.getRoom(data.roomId);
+    if (!room) return;
+    const element = { ...data.element, mapId: room.mapId || data.element.mapId };
+    if (!roomService.addElement(data.roomId, element)) return;
     // Broadcast finalized element to all other room operators
     socket.to(data.roomId).emit('element_commit', {
       userId: socket.id,
-      element: data.element,
+      element,
     });
   });
 
@@ -270,13 +277,27 @@ io.on('connection', (socket) => {
   });
 
   socket.on('canvas_clear', (data) => {
-    if (!isRoomMember(data.roomId) || !roomService.clearElements(data.roomId)) return;
-    socket.to(data.roomId).emit('canvas_clear');
+    const roomId = data.roomId.trim().toUpperCase();
+    const room = roomService.getRoom(roomId);
+    if (
+      !room ||
+      !isRoomMember(roomId) ||
+      data.mapId !== room.mapId ||
+      !roomService.clearElements(roomId, data.mapId)
+    ) return;
+    socket.to(roomId).emit('canvas_clear', { mapId: data.mapId });
   });
 
   socket.on('canvas_sync', (data) => {
-    if (!isRoomMember(data.roomId) || !roomService.replaceElements(data.roomId, data.elements)) return;
-    socket.to(data.roomId).emit('canvas_sync', { elements: data.elements });
+    const roomId = data.roomId.trim().toUpperCase();
+    const room = roomService.getRoom(roomId);
+    if (
+      !room ||
+      !isRoomMember(roomId) ||
+      data.mapId !== room.mapId ||
+      !roomService.replaceElements(roomId, data.mapId, data.elements)
+    ) return;
+    socket.to(roomId).emit('canvas_sync', { mapId: data.mapId, elements: data.elements });
   });
 
   // 6. WebRTC Voice Signaling & Status Relay
