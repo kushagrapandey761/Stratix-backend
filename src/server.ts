@@ -2,6 +2,7 @@ import express, { Request, Response } from 'express';
 import http from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
+import { randomUUID } from 'node:crypto';
 import {
   ClientToServerEvents,
   ServerToClientEvents,
@@ -11,6 +12,8 @@ import { roomService } from './services/roomService.js';
 
 const PORT = process.env.PORT || 3001;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:3000';
+const MAP_SIZE = 1000;
+const PING_SPACING = 44;
 
 const app = express();
 
@@ -220,6 +223,86 @@ io.on('connection', (socket) => {
     respond({ success: true });
   });
 
+  socket.on('select_agent_ability', (data, callback) => {
+    const respond = (response: { success: boolean; error?: string }) => callback?.(response);
+    const allowedAbilitySlots = ['Ability1', 'Ability2', 'Grenade', 'Ultimate'];
+    if (
+      !data ||
+      typeof data.roomId !== 'string' ||
+      typeof data.agentId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        data.agentId
+      ) ||
+      typeof data.abilitySlot !== 'string' ||
+      !allowedAbilitySlots.includes(data.abilitySlot) ||
+      typeof data.abilityName !== 'string' ||
+      data.abilityName.trim().length === 0 ||
+      data.abilityName.length > 80 ||
+      (data.abilityIcon !== null &&
+        (typeof data.abilityIcon !== 'string' ||
+          !isValorantAgentAbilityIcon(data.abilityIcon, data.agentId))) ||
+      !Number.isFinite(data.x) ||
+      !Number.isFinite(data.y) ||
+      data.x < 0 ||
+      data.x > 1000 ||
+      data.y < 0 ||
+      data.y > 1000
+    ) {
+      respond({ success: false, error: 'Invalid agent ability ping.' });
+      return;
+    }
+
+    const roomId = data.roomId.trim().toUpperCase();
+    const agentId = data.agentId.trim();
+    if (!isRoomMember(roomId)) {
+      respond({ success: false, error: 'You must be in the room to ping an ability.' });
+      return;
+    }
+
+    const room = roomService.getRoom(roomId);
+    const member = room?.members.find((roomMember) => roomMember.id === socket.id);
+    if (!room || !member || member.agent !== agentId) {
+      respond({ success: false, error: 'Select this agent before pinging its ability.' });
+      return;
+    }
+
+    const position = findAvailablePingPosition(
+      { x: data.x, y: data.y },
+      room.elements.flatMap((element) =>
+        element.type === 'ping' &&
+        element.mapId.toLowerCase() === (room.mapId || 'ascent').toLowerCase()
+          ? [{ x: element.x, y: element.y }]
+          : []
+      )
+    );
+    if (!position) {
+      respond({ success: false, error: 'There is no room near that location for another ping.' });
+      return;
+    }
+
+    const abilityPing = {
+      id: `ability-${socket.id}-${randomUUID()}`,
+      type: 'ping' as const,
+      mapId: room.mapId || 'ascent',
+      color: member.color,
+      strokeWidth: 2,
+      x: position.x,
+      y: position.y,
+      label: `${member.name}: ${data.abilityName.trim()}`,
+      imageUrl: data.abilityIcon || undefined,
+      ownerId: socket.id,
+      pingType: 'utility' as const,
+    };
+
+    if (!roomService.addElement(roomId, abilityPing)) {
+      respond({ success: false, error: 'Unable to save the ability ping.' });
+      return;
+    }
+
+    io.to(roomId).emit('element_commit', { userId: socket.id, element: abilityPing });
+    respond({ success: true });
+  });
+
   // 4. Real-time Cursors
   socket.on('cursor_move', (data) => {
     const { roomId, x, y } = data;
@@ -328,6 +411,47 @@ io.on('connection', (socket) => {
   });
 });
 
+function findAvailablePingPosition(
+  preferred: { x: number; y: number },
+  existingPings: Array<{ x: number; y: number }>
+): { x: number; y: number } | null {
+  const isAvailable = (position: { x: number; y: number }) =>
+    position.x >= 0 &&
+    position.x <= MAP_SIZE &&
+    position.y >= 0 &&
+    position.y <= MAP_SIZE &&
+    existingPings.every(
+      (ping) => Math.hypot(position.x - ping.x, position.y - ping.y) >= PING_SPACING
+    );
+
+  if (isAvailable(preferred)) return preferred;
+
+  const furthestMapEdge = Math.max(
+    preferred.x,
+    MAP_SIZE - preferred.x,
+    preferred.y,
+    MAP_SIZE - preferred.y
+  );
+  const maxRing = Math.ceil(furthestMapEdge / PING_SPACING);
+
+  for (let ring = 1; ring <= maxRing; ring += 1) {
+    for (let offset = -ring; offset <= ring; offset += 1) {
+      const candidates = [
+        { x: preferred.x + offset * PING_SPACING, y: preferred.y - ring * PING_SPACING },
+        { x: preferred.x + offset * PING_SPACING, y: preferred.y + ring * PING_SPACING },
+        { x: preferred.x - ring * PING_SPACING, y: preferred.y + offset * PING_SPACING },
+        { x: preferred.x + ring * PING_SPACING, y: preferred.y + offset * PING_SPACING },
+      ];
+
+      for (const candidate of candidates) {
+        if (isAvailable(candidate)) return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
 function isValorantAgentIcon(iconUrl: string | null): boolean {
   if (!iconUrl) return false;
 
@@ -337,6 +461,20 @@ function isValorantAgentIcon(iconUrl: string | null): boolean {
       url.protocol === 'https:' &&
       url.hostname === 'media.valorant-api.com' &&
       /^\/agents\/[^/]+\/[^/]+$/i.test(url.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isValorantAgentAbilityIcon(iconUrl: string, agentId: string): boolean {
+  try {
+    const url = new URL(iconUrl);
+    return (
+      url.origin === 'https://media.valorant-api.com' &&
+      !url.search &&
+      !url.hash &&
+      url.pathname.toLowerCase().startsWith(`/agents/${agentId.toLowerCase()}/`)
     );
   } catch {
     return false;
@@ -356,6 +494,21 @@ function handleUserLeave(socket: any, roomId: string) {
   if (room && !roomDeleted && room.elements.some((element) => element.id === agentMarkerId)) {
     roomService.removeElement(roomId, agentMarkerId);
     io.to(roomId).emit('element_delete', { elementId: agentMarkerId });
+  }
+
+  const ownedAbilityPingIds =
+    room?.elements
+      .filter(
+        (element) =>
+          element.type === 'ping' &&
+          element.ownerId === socket.id &&
+          element.id.startsWith(`ability-${socket.id}-`)
+      )
+      .map((element) => element.id) ?? [];
+  for (const elementId of ownedAbilityPingIds) {
+    if (roomService.removeElement(roomId, elementId)) {
+      io.to(roomId).emit('element_delete', { elementId });
+    }
   }
 
   // Inform clients to remove this user's cursor & any in-progress drawing

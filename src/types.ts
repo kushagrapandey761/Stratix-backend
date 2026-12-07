@@ -129,6 +129,18 @@ export interface ClientToServerEvents {
     },
     callback: (response: { success: boolean; error?: string }) => void
   ) => void;
+  select_agent_ability: (
+    data: {
+      roomId: string;
+      agentId: string;
+      abilitySlot: string;
+      abilityName: string;
+      abilityIcon: string | null;
+      x: number;
+      y: number;
+    },
+    callback: (response: { success: boolean; error?: string }) => void
+  ) => void;
   cursor_move: (data: { roomId: string; x: number; y: number }) => void;
   cursor_leave: (data: { roomId: string }) => void;
 
